@@ -1,0 +1,14 @@
+# Локальное окружение и кэши Python
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# Генерируемые диагностические материалы (test.indd/idml/pdf) — создаются при проверке
+diagnostics/
+
+# Служебные/временные файлы Windows и InDesign
+*.idlk
+*.tmp
+Thumbs.db
+desktop.ini

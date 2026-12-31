@@ -1,0 +1,42 @@
+InDesign AI Studio 0.51.0 — «ИИ: закрашивание фоном» теперь сам подбирает модель, умеющую редактировать изображения: если выбранная модель не поддерживает вывод картинки, запрашиваются image-модели провайдера (OpenRouter /models?output_modalities=image; OpenAI gpt-image-1 через /images/edits) и пробуются по очереди. Если ИИ совсем недоступен — фото остаются как есть, без размытия фона.
+
+Почему «ИИ: закрашивание фоном» не работал у вас (выпуск temp1 22:21:08, 0.50.0):
+- OpenAI, выбранная модель gpt-6.3-astra: «Недостаточно средств или квоты OpenAI (HTTP 429, credit_balance_exhausted) Пополните баланс или переключитесь на другой движок»;
+- OpenRouter, выбранная модель openai/gpt-6.2-astra: «HTTP 404. No endpoints found that support the requested output modalities: image, text» — эта модель умеет только текст/зрение и не возвращает изображение;
+- поэтому ИИ-очистка была недоступна, и по правилу 0.50 фото остались из исходного образца (фрагменты текста на фото), без замазывания фона. Вариант «Не удалять текст с фото» в следующем запуске (22:22) тоже оставлял фото как есть.
+
+Что сделано в 0.51.0:
+1. ai.list_image_models(key, provider) — список моделей провайдера с выводом изображений:
+   - OpenRouter: GET /models?output_modalities=image (если фильтр не поддержан — GET /models и отбор по architecture.output_modalities, где есть 'image'); порядок предпочтения: быстрые Gemini image flash (google/gemini-2.5-flash-image-preview, gemini-2.5-flash-image и т. п.), затем Gemini pro image, gpt-image, затем остальные (seedream, flux, …); текстовые модели отбрасываются;
+   - OpenAI: ['gpt-image-1', 'gpt-image-1-mini'] (без сетевого запроса);
+   - DeepSeek: [] (изображения не принимает).
+2. ai.remove_text_ai: для OpenAI-моделей редактирования (gpt-image-*, dall-e*) — запрос к OpenAI Images API /images/edits (multipart/form-data: model, prompt, size=auto, n=1, файл image — PNG образца; новый помощник _request_multipart), из ответа берётся data[0].b64_json; для чат-моделей с выводом изображений (OpenRouter Gemini image и др.) — прежний /chat/completions с modalities ["image","text"] и картинкой data URL.
+3. studio._ai_clean_sample: для каждого провайдера (OpenAI, OpenRouter; DeepSeek пропускается):
+   - сначала пробуется выбранная пользователем модель;
+   - если она не поддерживает вывод изображений (HTTP 404 «No endpoints found that support the requested output modalities», 400/422 с modalities, ответ без картинки) — один раз запрашиваются модели с выводом изображений (ai.list_image_models, кэш на запуск), в engine.log пишется их список («OpenRouter — модели с выводом изображений: …; пробуем их для закрашивания текста»), и по порядку пробуются до 3 image-моделей;
+   - ошибки баланса/квоты (429 credit_balance_exhausted), ключа, сети, временного лимита — провайдер пропускается (другие модели того же провайдера не мучаем); всего не более 4 попыток на провайдера;
+   - в engine.log: «очистка образца от текста (ИИ): запрос {Провайдер} / {модель}», «… {Провайдер} / {модель} недоступен (…); пробуем дальше / без очистки», «… {Провайдер} / {модель} вернул очищенное изображение (N байт, image/png)»;
+   - в отчёте и манифесте (clean_provider, clean_model) — фактически сработавшая модель, например «Очистка фото от текста образца: ИИ-закрашивание текста фоном (OpenRouter, модель google/gemini-2.5-flash-image-preview)».
+4. Если ни одна модель не сработала — clean_source=none, фото берутся из исходного образца как есть (текст остаётся), БЕЗ локального размытия фона (как в 0.50), в отчёте «Очистка фото от текста образца: не выполнялась — ИИ-закрашивание недоступно (текст на фото образца остался)».
+5. Очищенная картинка (sample_clean.png, clean_provider, clean_model, clean_image) кэшируется — следующие запуски/варианты берут её без новых запросов к ИИ.
+6. Версия приложения — 0.51.0, User-Agent в ai.py обновлён; README.txt (заголовок и новый пункт 44) обновлён.
+
+Проверка на этом компьютере (Python 3.14.4, Windows 11, Adobe InDesign 2027 22.0.1.10; временные данные; реальные проекты/файлы не изменялись — temp1 только читался; сетевые запросы не выполнялись — ИИ подменялся в тестах):
+- Новый автотест ids510_test.py — 4 проверки, пройдены все 4:
+  1) ai.list_image_models: OpenRouter — запрос /models?output_modalities=image, возвращаются только модели с выводом изображений в порядке предпочтения (google/gemini-2.5-flash-image-preview, google/gemini-2.5-pro-image-preview, black-forest-labs/flux-kontext-pro; текстовая openai/gpt-4o отброшена); при неподдержке фильтра — отбор из /models по architecture.output_modalities (google/gemini-2.5-flash-image, bytedance-seed/seedream-3.0); OpenAI — ["gpt-image-1","gpt-image-1-mini"]; DeepSeek — [];
+  2) ai.remove_text_ai для OpenAI gpt-image-1: запрос к /images/edits (multipart) с полями model=gpt-image-1, prompt (тот же промпт «Удали ВЕСЬ текст… фоновым изображением…»), size=auto, n=1 и файлом image (PNG, sample.png); ответ data[0].b64_json → (bytes PNG, image/png);
+  3) ваш случай (OpenAI gpt-6.3-astra — 429 credit_balance_exhausted; OpenRouter openai/gpt-6.2-astra — 404 No endpoints found that support the requested output modalities: image, text): вызовы remove_text_ai — (openai, gpt-6.3-astra) → (openrouter, openai/gpt-6.2-astra) → (openrouter, google/gemini-2.5-flash-image-preview, успех); list_image_models вызван только для OpenRouter (OpenAI пропущен после ошибки баланса); clean_source=ai, clean_provider=openrouter, clean_model=google/gemini-2.5-flash-image-preview, photo_text_mode=ai, photos_cleaned=[0..17]; в отчёте — «Очистка фото от текста образца: ИИ-закрашивание текста фоном (OpenRouter, модель google/gemini-2.5-flash-image-preview)» и 18 строк «Фото из образца: … — текст образца удалён»; в engine.log — все попытки, список image-моделей и успех; фото из очищенной картинки (красных букв заголовка на photo_1 нет — 0);
+  4) все image-модели тоже не сработали (404): перебор ограничен (openai/gpt-6.3-astra — пропуск по балансу; openai/gpt-6.2-astra + 3 image-модели = 5 вызовов), clean_source=none, clean_provider пуст, photos_cleaned=[], фото из исходного образца как есть (красные буквы заголовка на photo_1 на месте, счётчик > 1000), в отчёте «не выполнялась — ИИ-закрашивание недоступно (текст на фото образца остался)», без размытия фона.
+  - Открытых документов InDesign — 0.
+- Регрессия: ids500_test — 5 из 5; ids490_real_test — 9 из 9; ids480_real_test — 4 из 4; ids470_real_test — 6 из 6; ids460_test — 8 из 8; ids450_test — 7 из 7; ids440_test — 7 из 7; 0.43 — 4 из 4; 0.42 — 6 из 6; 0.40 — 5 из 5; 0.39 — 8 из 8; 0.38 — 5 из 5; 0.37 — 7 из 7; 0.36 — 4 из 4; 0.35 — 9 из 9; 0.34 — 9 из 9; 0.33 — 10 из 10; 0.32 — 9 из 9; 0.31 — 8 из 8; 0.30 — 9 из 9; 0.29 — 12 из 12; 0.28 — 11 из 11; 0.27 — 32 из 32; 0.24 — 17 из 17; Py-compile всех модулей — без ошибок.
+
+Как пользоваться:
+1. Перезапустите приложение (0.51.0).
+2. Вкладка «Образцы» → «По образцу» → «Текст на фото образца» = «ИИ: закрашивание фоном»; «Использовать ИИ» включён, ключ OpenRouter (или OpenAI с балансом) сохранён.
+3. «Создать варианты и экспортировать» — в engine.log смотрите строки «очистка образца от текста (ИИ): …»: после ошибки выбранной модели приложение само найдёт и попробует модели с выводом изображений; в отчёте будет «Очистка фото от текста образца: ИИ-закрашивание текста фоном (OpenRouter, модель …)» и пометки «— текст образца удалён» у фото.
+
+Ограничения:
+- Автоподбор моделей с выводом изображений опирается на каталог провайдера: у OpenRouter это /models?output_modalities=image; если у ключа нет доступа ни к одной image-модели или на счёте нет средств — ИИ-очистка не сработает, фото останутся как есть (без размытия), в engine.log будут причины по каждой попытке.
+- OpenAI без баланса (429 credit_balance_exhausted) пропускается целиком; для OpenAI-моделей gpt-image-1 нужен пополненный баланс OpenAI.
+- Качество закрашивания зависит от выбранной image-модели (Gemini image flash, как правило, хорошо убирает текст с фотографий, но возможны артефакты на мелком тексте).
+- «Локальное закрашивание (эвристика, размытие)» по-прежнему доступно в списке отдельным пунктом (размывает фон на месте букв); «Не удалять текст с фото» — фото без очистки.
